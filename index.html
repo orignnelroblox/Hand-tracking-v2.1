@@ -1,0 +1,569 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <title>Hand Controls Prototype v2</title>
+  <style>
+    :root {
+      --panel: rgba(8, 10, 16, .66);
+      --track: rgba(255,255,255,.12);
+      --text-soft: rgba(255,255,255,.72);
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #090b10;
+      color: white;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    #app {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    #video,
+    #overlay {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+
+    #overlay { pointer-events: none; }
+
+    #hud {
+      position: absolute;
+      z-index: 5;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      padding: 12px 14px;
+      border-radius: 16px;
+      background: var(--panel);
+      backdrop-filter: blur(10px);
+    }
+
+    #gesture {
+      font-size: 28px;
+      line-height: 1.05;
+      font-weight: 850;
+    }
+
+    #status {
+      margin-top: 5px;
+      color: var(--text-soft);
+      font-size: 14px;
+    }
+
+    #swirlTrack {
+      height: 7px;
+      margin-top: 10px;
+      overflow: hidden;
+      border-radius: 99px;
+      background: var(--track);
+    }
+
+    #swirlFill {
+      width: 0%;
+      height: 100%;
+      border-radius: inherit;
+      transition: width 70ms linear;
+    }
+
+    #debug {
+      position: absolute;
+      z-index: 5;
+      left: 12px;
+      bottom: 76px;
+      max-width: calc(100% - 24px);
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: var(--panel);
+      color: var(--text-soft);
+      font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+      pointer-events: none;
+    }
+
+    #start {
+      position: absolute;
+      z-index: 6;
+      left: 50%;
+      bottom: 20px;
+      transform: translateX(-50%);
+      border: 0;
+      border-radius: 999px;
+      padding: 14px 24px;
+      color: #111;
+      background: white;
+      font-size: 17px;
+      font-weight: 800;
+    }
+
+    #start:disabled { opacity: .65; }
+  </style>
+</head>
+
+<body>
+  <main id="app">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+
+    <section id="hud">
+      <div id="gesture">Waiting…</div>
+      <div id="status">Press START CAMERA.</div>
+      <div id="swirlTrack"><div id="swirlFill"></div></div>
+    </section>
+
+    <div id="debug">Hand: none</div>
+    <button id="start">START CAMERA</button>
+  </main>
+
+  <script type="module">
+    import {
+      GestureRecognizer,
+      FilesetResolver
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/vision_bundle.mjs";
+
+    const CONFIG = Object.freeze({
+      modelUrl:
+        "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task",
+
+      wasmUrl:
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.22-rc.20250304/wasm",
+
+      // One-hand game controller.
+      maxHands: 1,
+
+      // A tiny delay prevents the tracked hand from jumping around
+      // when another hand enters/leaves the camera view.
+      handSwitchLockMs: 220,
+
+      // Swirl is considered stopped after this much inactivity.
+      swirlStopMs: 130,
+
+      // Finger movement smoothing. Higher = smoother, but more lag.
+      landmarkSmoothing: 0.28,
+
+      // How much movement is required before it counts as current motion.
+      movementEpsilon: 0.004,
+
+      // Circular-motion detection.
+      minSwirlRadius: 0.035,
+      minSwirlTurn: Math.PI * 1.45,
+      historySize: 32
+    });
+
+    const $ = (id) => document.getElementById(id);
+
+    const video = $("video");
+    const canvas = $("overlay");
+    const ctx = canvas.getContext("2d");
+    const gestureEl = $("gesture");
+    const statusEl = $("status");
+    const debugEl = $("debug");
+    const swirlFill = $("swirlFill");
+    const startButton = $("start");
+
+    let recognizer = null;
+    let lastVideoTime = -1;
+    let lastFrameTime = performance.now();
+
+    const state = {
+      activeHand: null,
+      handSeenAt: 0,
+      lastHandCenter: null,
+
+      smoothLandmarks: null,
+      swirl: {
+        active: false,
+        score: 0,
+        lastMotionAt: 0,
+        points: [],
+        lastWristAngle: null
+      }
+    };
+
+    function clamp(value, min, max) {
+      return Math.max(min, Math.min(max, value));
+    }
+
+    function lerp(a, b, amount) {
+      return a + (b - a) * amount;
+    }
+
+    function distance(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    }
+
+    function angleBetween(a, b) {
+      return Math.atan2(b.y - a.y, b.x - a.x);
+    }
+
+    function wrappedAngleDelta(a, b) {
+      let delta = b - a;
+      while (delta > Math.PI) delta -= Math.PI * 2;
+      while (delta < -Math.PI) delta += Math.PI * 2;
+      return delta;
+    }
+
+    function resizeCanvas() {
+      if (!video.videoWidth || !video.videoHeight) return;
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+
+    /*
+      Smooth the landmark coordinates so hand switching and small
+      camera-tracking jitter don't make the UI look angry.
+    */
+    function smoothLandmarks(raw) {
+      if (!state.smoothLandmarks) {
+        state.smoothLandmarks = raw.map(p => ({ x: p.x, y: p.y, z: p.z ?? 0 }));
+        return state.smoothLandmarks;
+      }
+
+      const a = CONFIG.landmarkSmoothing;
+
+      state.smoothLandmarks = raw.map((p, i) => {
+        const previous = state.smoothLandmarks[i] ?? p;
+
+        return {
+          x: lerp(previous.x, p.x, a),
+          y: lerp(previous.y, p.y, a),
+          z: lerp(previous.z ?? 0, p.z ?? 0, a)
+        };
+      });
+
+      return state.smoothLandmarks;
+    }
+
+    /*
+      Keep the hand identity stable. With numHands=1, MediaPipe chooses
+      one hand. This small lock prevents rapid hand-to-hand switching
+      from immediately becoming a control jump.
+    */
+    function updateHandLock(landmarks, now) {
+      if (!landmarks) {
+        state.activeHand = null;
+        state.lastHandCenter = null;
+        return false;
+      }
+
+      const wrist = landmarks[0];
+
+      if (!state.activeHand) {
+        state.activeHand = "hand";
+        state.handSeenAt = now;
+        state.lastHandCenter = { x: wrist.x, y: wrist.y };
+        return true;
+      }
+
+      const jump = distance(wrist, state.lastHandCenter);
+
+      // A normal frame-to-frame hand movement is small.
+      // A sudden huge jump is treated as a possible hand switch.
+      if (jump > 0.28 && now - state.handSeenAt < CONFIG.handSwitchLockMs) {
+        return false;
+      }
+
+      state.handSeenAt = now;
+      state.lastHandCenter = {
+        x: lerp(state.lastHandCenter.x, wrist.x, 0.35),
+        y: lerp(state.lastHandCenter.y, wrist.y, 0.35)
+      };
+
+      return true;
+    }
+
+    function resetSwirl(now) {
+      const s = state.swirl;
+
+      s.active = false;
+      s.score = 0;
+      s.points.length = 0;
+      s.lastWristAngle = null;
+      s.lastMotionAt = now;
+      swirlFill.style.width = "0%";
+    }
+
+    function updateSwirl(landmarks, gestureName, now) {
+      const s = state.swirl;
+
+      // Swirling is only possible while the player is pointing.
+      if (gestureName !== "Pointing_Up") {
+        resetSwirl(now);
+        return;
+      }
+
+      const fingertip = landmarks[8];
+      const wrist = landmarks[0];
+
+      const movement = state.lastHandCenter
+        ? distance(fingertip, state.lastHandCenter)
+        : 0;
+
+      const wristAngle = angleBetween(wrist, fingertip);
+
+      if (s.lastWristAngle !== null) {
+        const angularMovement = Math.abs(
+          wrappedAngleDelta(s.lastWristAngle, wristAngle)
+        );
+
+        if (angularMovement > 0.035) {
+          s.score += angularMovement / (Math.PI * 2);
+        }
+      }
+
+      s.lastWristAngle = wristAngle;
+
+      s.points.push({
+        x: fingertip.x,
+        y: fingertip.y,
+        t: now
+      });
+
+      while (s.points.length > CONFIG.historySize) {
+        s.points.shift();
+      }
+
+      // Only movement that is happening NOW keeps the swirl alive.
+      if (movement > CONFIG.movementEpsilon) {
+        s.lastMotionAt = now;
+      }
+
+      const isCurrentlyMoving =
+        now - s.lastMotionAt <= CONFIG.swirlStopMs;
+
+      if (s.points.length >= 18) {
+        let cx = 0;
+        let cy = 0;
+
+        for (const p of s.points) {
+          cx += p.x;
+          cy += p.y;
+        }
+
+        cx /= s.points.length;
+        cy /= s.points.length;
+
+        let totalTurn = 0;
+
+        for (let i = 1; i < s.points.length; i++) {
+          const a = Math.atan2(
+            s.points[i - 1].y - cy,
+            s.points[i - 1].x - cx
+          );
+
+          const b = Math.atan2(
+            s.points[i].y - cy,
+            s.points[i].x - cx
+          );
+
+          totalTurn += Math.abs(wrappedAngleDelta(a, b));
+        }
+
+        const radius =
+          s.points.reduce(
+            (sum, p) => sum + Math.hypot(p.x - cx, p.y - cy),
+            0
+          ) / s.points.length;
+
+        const circularMotion =
+          radius > CONFIG.minSwirlRadius &&
+          totalTurn > CONFIG.minSwirlTurn;
+
+        if (circularMotion && isCurrentlyMoving) {
+          s.active = true;
+        }
+      }
+
+      // The important fix: stopping is based on CURRENT movement,
+      // not on how much circular motion happened in the past.
+      if (s.active && !isCurrentlyMoving) {
+        s.active = false;
+        s.score = 0;
+        s.points.length = 0;
+        s.lastWristAngle = null;
+      }
+
+      const displayedScore = clamp(s.score, 0, 1);
+      swirlFill.style.width = `${displayedScore * 100}%`;
+
+      if (s.active) {
+        gestureEl.textContent = "🌀 SWIRL";
+        statusEl.textContent = "Circular motion detected.";
+      }
+    }
+
+    /*
+      Draw landmarks in the camera's native coordinate space.
+      The CSS mirrors both the video and canvas, so they stay aligned.
+    */
+    function drawLandmarks(landmarks) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      if (!landmarks) return;
+
+      for (const point of landmarks) {
+        const x = point.x * canvas.width;
+        const y = point.y * canvas.height;
+
+        ctx.beginPath();
+        ctx.arc(x, y, 5, 0, Math.PI * 2);
+        ctx.fillStyle = "#6ee7ff";
+        ctx.fill();
+      }
+
+      const fingertip = landmarks[8];
+      const x = fingertip.x * canvas.width;
+      const y = fingertip.y * canvas.height;
+
+      ctx.beginPath();
+      ctx.arc(x, y, 13, 0, Math.PI * 2);
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+
+    function processResult(result, now) {
+      const rawLandmarks = result.landmarks?.[0];
+
+      if (!rawLandmarks) {
+        gestureEl.textContent = "No hand";
+        statusEl.textContent = "Put one hand in view.";
+        debugEl.textContent = "Hand: none";
+
+        drawLandmarks(null);
+        state.smoothLandmarks = null;
+        resetSwirl(now);
+        return;
+      }
+
+      if (!updateHandLock(rawLandmarks, now)) {
+        return;
+      }
+
+      const landmarks = smoothLandmarks(rawLandmarks);
+      drawLandmarks(landmarks);
+
+      const topGesture = result.gestures?.[0]?.[0];
+      const gestureName = topGesture?.categoryName ?? "Unknown";
+      const confidence = topGesture?.score ?? 0;
+
+      const labels = {
+        Pointing_Up: "☝️ POINT",
+        Victory: "✌️ PEACE",
+        Closed_Fist: "✊ FIST",
+        Open_Palm: "🖐️ OPEN PALM"
+      };
+
+      gestureEl.textContent =
+        labels[gestureName] ?? gestureName;
+
+      statusEl.textContent =
+        `Confidence: ${(confidence * 100).toFixed(0)}%`;
+
+      debugEl.textContent =
+        `Hand: detected | index=${landmarks[8].x.toFixed(2)},${landmarks[8].y.toFixed(2)}`;
+
+      updateSwirl(landmarks, gestureName, now);
+    }
+
+    async function frameLoop() {
+      const now = performance.now();
+
+      if (
+        video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+        video.currentTime !== lastVideoTime
+      ) {
+        lastVideoTime = video.currentTime;
+
+        const result =
+          recognizer.recognizeForVideo(video, now);
+
+        processResult(result, now);
+      }
+
+      lastFrameTime = now;
+      requestAnimationFrame(frameLoop);
+    }
+
+    async function startCamera() {
+      startButton.disabled = true;
+      startButton.textContent = "LOADING…";
+
+      try {
+        statusEl.textContent = "Loading hand model…";
+
+        const vision = await FilesetResolver.forVisionTasks(
+          CONFIG.wasmUrl
+        );
+
+        recognizer =
+          await GestureRecognizer.createFromOptions(
+            vision,
+            {
+              baseOptions: {
+                modelAssetPath: CONFIG.modelUrl
+              },
+
+              runningMode: "VIDEO",
+              numHands: CONFIG.maxHands,
+
+              minHandDetectionConfidence: 0.55,
+              minHandPresenceConfidence: 0.55,
+              minTrackingConfidence: 0.55
+            }
+          );
+
+        statusEl.textContent =
+          "Requesting camera permission…";
+
+        const stream =
+          await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: "user",
+              width: { ideal: 640 },
+              height: { ideal: 480 }
+            },
+            audio: false
+          });
+
+        video.srcObject = stream;
+
+        await video.play();
+        resizeCanvas();
+
+        startButton.style.display = "none";
+        statusEl.textContent =
+          "Hand tracking active.";
+
+        requestAnimationFrame(frameLoop);
+      } catch (error) {
+        console.error(error);
+
+        statusEl.textContent =
+          `Camera/model failed: ${error?.message ?? error}`;
+
+        startButton.disabled = false;
+        startButton.textContent = "TRY AGAIN";
+      }
+    }
+
+    video.addEventListener("loadedmetadata", resizeCanvas);
+    window.addEventListener("resize", resizeCanvas);
+    startButton.addEventListener("click", startCamera);
+  </script>
+</body>
+</html>
